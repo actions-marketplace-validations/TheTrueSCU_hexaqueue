@@ -9,6 +9,17 @@ from pytest_hexaqueue.adapters.client import (
 from pytest_hexaqueue.domain.slice import TestRunSession, TestSliceSpec
 
 
+@pytest.fixture(autouse=True)
+def _clear_github_oidc_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep mocked HTTP client unit tests hermetic inside GitHub Actions runners."""
+    for key in (
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "HEXAQUEUE_GITHUB_OIDC_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.mark.asyncio
 async def test_in_memory_client_lifecycle_and_multi_csp() -> None:
     """Test in-memory simulation client with free-tier multi-CSP simulation."""
@@ -345,11 +356,11 @@ async def test_client_cancel_run_async_sync_and_in_memory(
     assert fail_sync is False
     assert (
         "ASYNC_POST",
-        "http://mocked-hexaqueue:8000/api/v1/test/runs/sess-123/cancel",
+        "http://mocked-hexaqueue:8000/v1/test/runs/sess-123/cancel",
     ) in calls
     assert (
         "SYNC_POST",
-        "http://mocked-hexaqueue:8000/api/v1/test/runs/sess-456/cancel",
+        "http://mocked-hexaqueue:8000/v1/test/runs/sess-456/cancel",
     ) in calls
 
     mem = InMemoryTestDispatchClient()
