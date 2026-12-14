@@ -156,15 +156,78 @@ async def test_console_panel_refresh_and_filters(
     assert body_h is False
 
 
-def test_role_view_gating_and_fieldset_tab_groups(
+@pytest.mark.parametrize(
+    ("active_role", "expected_tabs", "forbidden_tabs"),
+    [
+        (
+            "viewer",
+            ["Jobs", "Runs & DAG", "History Explorer"],
+            [
+                "Collateral & Quarantine",
+                "Active Nodes & Topology",
+                "Fair-Share & Quotas",
+            ],
+        ),
+        (
+            "user",
+            ["Jobs", "Runs & DAG", "History Explorer", "Collateral & Quarantine"],
+            ["Active Nodes & Topology", "Fair-Share & Quotas"],
+        ),
+        (
+            "finops",
+            ["Jobs", "Runs & DAG", "History Explorer", "Fair-Share & Quotas"],
+            ["Collateral & Quarantine", "Active Nodes & Topology"],
+        ),
+        (
+            "operator",
+            [
+                "Jobs",
+                "Runs & DAG",
+                "History Explorer",
+                "Collateral & Quarantine",
+                "Active Nodes & Topology",
+                "Fair-Share & Quotas",
+            ],
+            [],
+        ),
+        (
+            "auditor",
+            [
+                "Jobs",
+                "Runs & DAG",
+                "History Explorer",
+                "Collateral & Quarantine",
+                "Active Nodes & Topology",
+                "Fair-Share & Quotas",
+            ],
+            [],
+        ),
+        (
+            "admin",
+            [
+                "Jobs",
+                "Runs & DAG",
+                "History Explorer",
+                "Collateral & Quarantine",
+                "Active Nodes & Topology",
+                "Fair-Share & Quotas",
+            ],
+            [],
+        ),
+    ],
+)
+def test_role_view_gating_and_permission_tabs(
     monkeypatch: pytest.MonkeyPatch,
     fake_el: Any,
+    active_role: str,
+    expected_tabs: list[str],
+    forbidden_tabs: list[str],
 ) -> None:
-    """Verify Viewing-as role bounding and User/Admin `<fieldset>` tab groups."""
+    """Verify Viewing-as role bounding and permission-gated flat tab bar across roles."""
     from hexaqueue_core.domain.cqrs import ClusterStatsReport
     from hexaqueue_dashboard.adapters.ui.state import ConsoleUIState
 
-    admin_ident = Identity(user_id="rjdw", roles=frozenset({"admin", "user"}))
+    admin_ident = Identity(user_id="rjdw", roles=frozenset({"admin"}))
     user_ident = Identity(user_id="bob", roles=frozenset({"user"}))
 
     assert nicegui_ui._resolve_is_admin_view(admin_ident, "admin") is True
@@ -191,22 +254,16 @@ def test_role_view_gating_and_fieldset_tab_groups(
         active_workers=0,
     )
     snapshot = (stats, [], [], [], "{}")
-    ui_state = ConsoleUIState()
+    ui_state = ConsoleUIState(active_role=active_role)
 
     nicegui_ui._render_kpi_and_tabs(
-        snapshot, ui_state, lambda *_a, **_k: None, is_admin_view=False
+        snapshot, ui_state, lambda *_a, **_k: None, identity=admin_ident
     )
-    assert "Active Nodes & Topology" not in seen_buttons
-    assert seen_elements.count("fieldset") == 1
-
-    seen_buttons.clear()
-    seen_elements.clear()
-    nicegui_ui._render_kpi_and_tabs(
-        snapshot, ui_state, lambda *_a, **_k: None, is_admin_view=True
-    )
-    assert "Active Nodes & Topology" in seen_buttons
-    assert "Fair-Share & Quotas" in seen_buttons
-    assert seen_elements.count("fieldset") == 2
+    assert "fieldset" not in seen_elements
+    for tab in expected_tabs:
+        assert tab in seen_buttons
+    for tab in forbidden_tabs:
+        assert tab not in seen_buttons
 
 
 def test_apply_body_refresh_updates_nodes_table_in_place() -> None:
@@ -264,3 +321,45 @@ def test_apply_body_refresh_updates_nodes_table_in_place() -> None:
     ui_state.node_table_ref["workers"] = ("node-other",)
     nicegui_ui._apply_body_refresh(ui_state, next_data, body, force=False)
     assert body.refreshed == 2
+
+
+def test_pwa_offline_fallback_mounted_on_dashboard_app() -> None:
+    """Verify Hexaqueue PWA mounts branded /dashboard/offline.html and sw.js."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from hexastack_ui.adapters.nicegui.pwa import mount_pwa_assets
+
+    app = FastAPI()
+    mount_pwa_assets(
+        app,
+        name="Hexaqueue Operator Console",
+        short_name="Hexaqueue",
+        start_url="/dashboard/ui",
+        scope="/dashboard/",
+        theme_color="#0f172a",
+        background_color="#1d4ed8",
+        manifest_path="/dashboard/manifest.webmanifest",
+        sw_path="/dashboard/sw.js",
+        offline_path="/dashboard/offline.html",
+        offline_title="Hexaqueue Console Unreachable",
+        offline_message=(
+            "Unable to reach the Hexaqueue controller. "
+            "Check your network or Tailscale connection and try again."
+        ),
+        offline_retry_label="Retry Connection",
+        offline_theme_color="#0f172a",
+        offline_background_color="#020617",
+        offline_accent_color="#1d4ed8",
+        offline_auto_retry_seconds=15,
+    )
+    with TestClient(app) as client:
+        offline_resp = client.get("/dashboard/offline.html")
+        assert offline_resp.status_code == 200
+        body = offline_resp.text
+        assert "Hexaqueue Console Unreachable" in body
+        assert "Retry Connection" in body
+        assert "Tailscale" in body
+
+        sw_resp = client.get("/dashboard/sw.js")
+        assert sw_resp.status_code == 200
+        assert "/dashboard/offline.html" in sw_resp.text

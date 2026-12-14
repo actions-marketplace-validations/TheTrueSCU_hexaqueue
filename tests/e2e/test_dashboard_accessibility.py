@@ -360,7 +360,7 @@ async def _run_dashboard_wcag_checks(page: Page, dashboard_server: str) -> None:
         "button", name="Switch to Collateral and Quarantine view"
     ).click()
     await expect(
-        page.get_by_text("Collateral & Quarantine", exact=True)
+        page.get_by_text("Collateral & Quarantine", exact=True).last
     ).to_be_visible()
 
     collateral_violations = await run_axe_scan(page)
@@ -515,6 +515,14 @@ async def test_dashboard_pwa_manifest_and_service_worker(
             sw_resp = await page.request.get(f"{base_url}/dashboard/sw.js")
             assert sw_resp.status == 200
             assert "javascript" in sw_resp.headers.get("content-type", "")
+            sw_text = await sw_resp.text()
+            assert "/dashboard/offline.html" in sw_text
+
+            offline_resp = await page.request.get(f"{base_url}/dashboard/offline.html")
+            assert offline_resp.status == 200
+            offline_html = await offline_resp.text()
+            assert "Hexaqueue Console Unreachable" in offline_html
+            assert "Retry Connection" in offline_html
 
             await page.goto(dashboard_server)
             await expect(page.get_by_text("Hexaqueue Operator Sign In")).to_be_visible()
