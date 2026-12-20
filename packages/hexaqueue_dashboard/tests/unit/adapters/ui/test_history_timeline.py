@@ -263,7 +263,9 @@ async def test_render_history_timeline_tab_and_click_handlers(
     assert opened_runs == ["run-click-1"]
 
     # Also verify HistoryView switches to timeline with default 48h window
-    from hexaqueue_dashboard.adapters.ui import history_view as hv_mod
+    from hexaqueue_dashboard.adapters.ui.history_view import analytics as hv_analytics
+    from hexaqueue_dashboard.adapters.ui.history_view import section as hv_section
+    from hexaqueue_dashboard.adapters.ui.history_view import tables as hv_tables
 
     buttons: list[str] = []
     hv_ui = SimpleNamespace(
@@ -274,9 +276,11 @@ async def test_render_history_timeline_tab_and_click_handlers(
         select=lambda *_a, **_k: fake_el(),
         button=lambda text="", *_a, **_k: buttons.append(str(text)) or fake_el(),
     )
-    monkeypatch.setattr(hv_mod, "ui", hv_ui)
+    monkeypatch.setattr(hv_analytics, "ui", hv_ui)
+    monkeypatch.setattr(hv_tables, "ui", hv_ui)
+    monkeypatch.setattr(hv_section, "ui", hv_ui)
     state = HistoryUIState(kind="timeline")
-    hv_mod.render_history_section(pipeline, ident, [run], [job], state)
+    hv_section.render_history_section(pipeline, ident, [run], [job], state)
     assert "Timeline" in buttons
     assert state.date_from != ""
     assert state.date_to != ""
@@ -451,3 +455,38 @@ def test_dashboard_static_js_syntax_and_unit_tests() -> None:
         check=False,
     )
     assert res.returncode == 0, f"JS unit tests failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_build_history_timeline_option_includes_maintenance_red_band() -> None:
+    """Verify cluster maintenance windows render as translucent red vertical markArea bands."""
+    base = datetime(2026, 12, 19, 10, 0, tzinfo=UTC)
+    job = JobSpec(
+        id="job-maint-1",
+        run_id="run-maint-1",
+        name="build",
+        command="true",
+        created_at=base,
+        updated_at=base + timedelta(minutes=5),
+    )
+    option = tl_mod.build_history_timeline_option(
+        [job],
+        [],
+        now=base + timedelta(minutes=10),
+        maintenance_windows=[
+            {
+                "started_at": "2026-12-19T10:02:00+00:00",
+                "ended_at": "2026-12-19T10:03:00+00:00",
+                "mode": "drain",
+                "reason": "upgrade",
+            }
+        ],
+    )
+    mark_data = option["series"][0]["markArea"]["data"]
+    maint_bands = [
+        band
+        for band in mark_data
+        if band[0].get("meta", {}).get("kind") == "maintenance"
+    ]
+    assert len(maint_bands) == 1
+    assert maint_bands[0][0]["itemStyle"]["color"] == "rgba(239, 68, 68, 0.16)"
+    assert maint_bands[0][1]["xAxis"] > maint_bands[0][0]["xAxis"]
