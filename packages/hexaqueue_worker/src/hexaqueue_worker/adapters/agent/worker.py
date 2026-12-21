@@ -15,6 +15,7 @@ import httpx
 from hexaqueue_core.domain.lease import (
     SliceLease,
     SliceReportPayload,
+    TrustTier,
     WorkerRegistration,
 )
 from hexaqueue_worker.adapters.agent.env import (
@@ -41,9 +42,12 @@ class WorkerAgent(_WorkerExecutionMixin):
         self,
         config: WorkerAgentConfig | None = None,
         client: httpx.AsyncClient | None = None,
+        *,
+        on_registered: Any = None,
     ) -> None:
         self.config = config or WorkerAgentConfig.from_env()
         self._custom_client = client
+        self._on_registered = on_registered
         self._active_leases: set[str] = set()
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
         self._cancelled_leases: set[str] = set()
@@ -58,8 +62,68 @@ class WorkerAgent(_WorkerExecutionMixin):
             headers["authorization"] = f"Bearer {self.config.auth_token}"
         return headers
 
+    def _read_battery_status(self) -> tuple[float | None, bool | None]:
+        """Read (battery_pct, on_ac_power) from Linux sysfs when available."""
+        supply_dir = Path("/sys/class/power_supply")
+        if not supply_dir.is_dir():
+            return None, None
+        battery_pct: float | None = None
+        on_ac: bool | None = None
+        for entry in supply_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                ptype = (entry / "type").read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if ptype == "Mains":
+                with contextlib.suppress(OSError):
+                    online = (entry / "online").read_text(encoding="utf-8").strip()
+                    on_ac = online == "1"
+            elif ptype == "Battery" and battery_pct is None:
+                with contextlib.suppress(OSError, ValueError):
+                    cap = (entry / "capacity").read_text(encoding="utf-8").strip()
+                    battery_pct = float(cap)
+        return battery_pct, on_ac
+
+    def _sleep_inhibitor_command(self) -> list[str] | None:
+        """Return platform-appropriate sleep inhibitor command while active."""
+        import shutil
+        import sys
+
+        if sys.platform == "darwin" and shutil.which("caffeinate"):
+            return ["caffeinate", "-i", "-s"]
+        if sys.platform.startswith("linux") and shutil.which("systemd-inhibit"):
+            return [
+                "systemd-inhibit",
+                "--what=sleep:idle",
+                "--who=hexaqueue-worker",
+                "--why=Executing active Hexaqueue slice lease",
+                "sleep",
+                "infinity",
+            ]
+        return None
+
+    def should_drain_for_battery(self) -> bool:
+        """Return True when discharging below the critical battery floor."""
+        battery_pct, on_ac = self._read_battery_status()
+        if battery_pct is None or on_ac is True:
+            return False
+        return battery_pct < self.config.critical_battery_pct
+
     def _should_throttle_polling(self) -> bool:
-        """Return True if local host CPU or memory exceeds workstation thresholds."""
+        """Return True if host CPU, memory, or battery exceeds workstation thresholds."""
+        if self.config.ac_only or self.config.min_battery_pct is not None:
+            battery_pct, on_ac = self._read_battery_status()
+            if self.config.ac_only and on_ac is False:
+                return True
+            if (
+                self.config.min_battery_pct is not None
+                and battery_pct is not None
+                and on_ac is not True
+                and battery_pct < self.config.min_battery_pct
+            ):
+                return True
         cpu_limit = self.config.max_cpu_pct
         if cpu_limit is None and self.config.idle_only:
             cpu_limit = 50.0
@@ -80,6 +144,28 @@ class WorkerAgent(_WorkerExecutionMixin):
             and isinstance(mem_used, (int, float))
             and mem_used > mem_limit
         )
+
+    async def release_active_leases(self, client: httpx.AsyncClient) -> int:
+        """Best-effort fast release of active leases on suspend or shutdown.
+
+        Args:
+            client: Active HTTP client.
+
+        Returns:
+            Number of leases released back to the controller.
+        """
+        released = 0
+        for lease_id in list(self._active_leases):
+            url = f"{self.config.controller_url}/worker/{self.config.worker_id}/lease/{lease_id}/report"
+            with contextlib.suppress(httpx.HTTPError, OSError):
+                resp = await client.post(
+                    url,
+                    json={"outcome": "PREEMPTED", "summary": "worker_suspend_or_exit"},
+                    headers=self._headers(),
+                )
+                if resp.status_code < 400:
+                    released += 1
+        return released
 
     def stop(self) -> None:
         """Signal the worker agent to terminate the execution loop."""
@@ -102,13 +188,46 @@ class WorkerAgent(_WorkerExecutionMixin):
             ocpus=self.config.ocpus,
             memory_mb=self.config.memory_mb,
             labels=dict(self.config.labels),
+            trust_tier=TrustTier(self.config.trust_tier),
+            owner_id=self.config.owner_id,
+            team_id=self.config.team_id,
+            requested_admin=self.config.requested_admin,
+            lease_ttl_seconds=self.config.lease_ttl_seconds,
         ).model_dump(mode="json")
 
         try:
             resp = await client.post(url, json=payload, headers=self._headers())
-            return resp.status_code == 201
+            if resp.status_code != 201:
+                return False
+            with contextlib.suppress(ValueError, TypeError):
+                data = resp.json()
+                if isinstance(data, dict):
+                    assigned_id = data.get("worker_id")
+                    if isinstance(assigned_id, str) and assigned_id.strip():
+                        self.config.worker_id = assigned_id.strip()
+                    assigned_tier = data.get("trust_tier")
+                    if isinstance(assigned_tier, str) and assigned_tier.strip():
+                        self.config.trust_tier = assigned_tier.strip().upper()
+                    assigned_pool = data.get("pool")
+                    if isinstance(assigned_pool, str) and assigned_pool.strip():
+                        self.config.labels["pool"] = assigned_pool.strip().lower()
+            if callable(self._on_registered):
+                self._on_registered(
+                    self.config.worker_id,
+                    self.config.labels.get("pool", ""),
+                    self.config.trust_tier,
+                )
+            return True
         except Exception:
             return False
+
+    async def deregister(self, client: httpx.AsyncClient) -> bool:
+        """Gracefully remove this worker from the coordinator on explicit leave/exit."""
+        url = f"{self.config.controller_url}/worker/{self.config.worker_id}/deregister"
+        with contextlib.suppress(httpx.HTTPError, OSError):
+            resp = await client.post(url, headers=self._headers())
+            return resp.status_code < 400
+        return False
 
     def _collect_host_telemetry(self) -> dict[str, Any]:
         """Collect lightweight live host CPU, load average, RAM, and scratch disk telemetry."""
@@ -354,6 +473,10 @@ class WorkerAgent(_WorkerExecutionMixin):
                 heartbeat_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await heartbeat_task
+
+            if self._stop_event.is_set():
+                await self.release_active_leases(client)
+                await self.deregister(client)
 
             self._cleanup_agent_scratch()
 
