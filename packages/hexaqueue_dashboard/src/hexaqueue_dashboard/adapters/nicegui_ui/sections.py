@@ -156,9 +156,15 @@ def _resolve_authz_for_ui(
 ) -> AuthzContext:
     """Resolve compiled AuthzContext for dashboard tab and KPI visibility."""
     if identity is not None:
+        claims = getattr(identity, "claims", None) or {}
+        raw_teams = claims.get("teams") if isinstance(claims, dict) else ()
+        raw_lead_teams = claims.get("lead_teams") if isinstance(claims, dict) else ()
         return AuthzContext.from_roles(
             identity.user_id,
             identity.roles or {"user"},
+            explicit_permissions=identity.permissions,
+            project_ids=[str(t) for t in (raw_teams or ()) if str(t).strip()],
+            lead_team_ids=[str(t) for t in (raw_lead_teams or ()) if str(t).strip()],
             active_role=active_role,
         )
     return AuthzContext.from_roles("default", ["admin"] if is_admin_view else ["user"])
@@ -451,6 +457,7 @@ def _render_console_header(
     on_role_change: Any = None,
     show_csp_details: bool = False,
     on_csp_toggle: Any = None,
+    nodes_getter: Any = None,
     feature_flags: HexaqueueFeatureFlags | None = None,
 ) -> None:
     """Render top navigation header with live badge, role switcher, CSP toggle, refresh, and sign-out."""
@@ -514,10 +521,14 @@ def _render_console_header(
             if auth_manager is not None:
                 ui.button(
                     "Profile",
-                    on_click=lambda: open_profile_dialog(auth_manager, identity),
+                    on_click=lambda: open_profile_dialog(
+                        auth_manager,
+                        identity,
+                        nodes=nodes_getter() if callable(nodes_getter) else (),
+                    ),
                     icon="account_circle",
                 ).props('aria-label="Open operator profile"').tooltip(
-                    "GitHub link, password, and sign out"
+                    "GitHub link, password, workstations, and sign out"
                 )
             else:
 
