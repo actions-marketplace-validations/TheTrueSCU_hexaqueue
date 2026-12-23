@@ -1,6 +1,6 @@
 [project]
 name = "hexaqueue-workspace"
-version = "0.16.0"
+version = "0.16.1"
 description = "Hexaqueue - Cloud-Agnostic HPC Batch Scheduler and Distributed Job Orchestrator"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -43,7 +43,7 @@ dev = [
     "detect-secrets>=1.5.0",
     "diagrams>=0.23.0",
     "faker>=33.0.0",
-    "hexaqual[all]>=0.15.2",
+    "hexaqual[all]>=0.17.0",
     "hexastack-cli>=0.11.0",
     "hypothesis>=6.120.0",
     "import-linter>=2.13",
