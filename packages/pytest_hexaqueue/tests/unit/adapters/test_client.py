@@ -119,6 +119,11 @@ async def test_http_dispatch_client_success_mocked(
         async def __aexit__(self, *args: object) -> None:
             pass
 
+        async def request(
+            self, method: str, url: str, **kwargs: object
+        ) -> httpx.Response:
+            return await self.get(url) if method == "GET" else await self.post(url)
+
         async def get(self, url: str) -> httpx.Response:
             return httpx.Response(200, json={"status": "healthy"})
 
@@ -181,6 +186,11 @@ async def test_http_dispatch_client_error_response_mocked(
         async def __aexit__(self, *args: object) -> None:
             pass
 
+        async def request(
+            self, method: str, url: str, **kwargs: object
+        ) -> httpx.Response:
+            return await self.post(url)
+
         async def post(
             self, url: str, json: dict[str, object] | None = None
         ) -> httpx.Response:
@@ -213,6 +223,11 @@ async def test_http_dispatch_client_bearer_token(
 
         async def __aexit__(self, *args: object) -> None:
             pass
+
+        async def request(
+            self, method: str, url: str, **kwargs: object
+        ) -> httpx.Response:
+            return await self.get(url) if method == "GET" else await self.post(url)
 
         async def get(self, url: str) -> httpx.Response:
             return httpx.Response(200, json={"status": "ok"})
@@ -258,6 +273,15 @@ async def test_http_dispatch_client_collateral_staging_and_cache(
 
         async def __aexit__(self, *args: object) -> None:
             pass
+
+        async def request(
+            self, method: str, url: str, **kwargs: object
+        ) -> httpx.Response:
+            return (
+                await self.get(url)
+                if method == "GET"
+                else await self.post(url, **kwargs)
+            )
 
         async def get(self, url: str) -> httpx.Response:
             requests_made.append(("GET", url))
@@ -317,6 +341,11 @@ async def test_client_cancel_run_async_sync_and_in_memory(
         async def __aexit__(self, *args: object) -> None:
             pass
 
+        async def request(
+            self, method: str, url: str, **kwargs: object
+        ) -> httpx.Response:
+            return await self.post(url, **kwargs)
+
         async def post(self, url: str, **kwargs: object) -> httpx.Response:
             calls.append(("ASYNC_POST", url))
             if "fail-sid" in url:
@@ -332,6 +361,12 @@ async def test_client_cancel_run_async_sync_and_in_memory(
 
         def __exit__(self, *args: object) -> None:
             pass
+
+        def close(self) -> None:
+            pass
+
+        def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+            return self.post(url, **kwargs)
 
         def post(self, url: str, **kwargs: object) -> httpx.Response:
             calls.append(("SYNC_POST", url))
@@ -387,6 +422,11 @@ async def test_client_sends_github_oidc_header(
 
         async def __aexit__(self, *args: object) -> None:
             pass
+
+        async def request(
+            self, method: str, url: str, **kwargs: object
+        ) -> httpx.Response:
+            return await self.post(url, **kwargs)
 
         async def post(self, url: str, **kwargs: object) -> httpx.Response:
             return httpx.Response(200, json={"reports": []})
