@@ -290,3 +290,59 @@ Remote operators and workstation CLIs (`hq context`, `hq auth login`) need secur
 
 ### Rejected Alternatives
 - *Public Nginx reverse proxy on port 443*: Rejected because public ingress increases scanning and credential-stuffing exposure.
+
+---
+
+## ADR-013: Multi-Format Wire Serialization & Codec Negotiation
+
+### Context
+Worker heartbeats, telemetry batches, and result payloads originally used JSON exclusively, limiting throughput and memory efficiency for high-volume binary/tabular workloads while requiring strict backward compatibility with JSON-only clients.
+
+### Decision
+1. **Hexagonal Codec Port (`hexaqueue_core.ports.codec`)**:
+   - Define a codec port and domain framing types (`ContentEncoding`, `PayloadContentType`, `DEFAULT_COMPRESSION_THRESHOLD_BYTES`) with adapters for JSON, MessagePack, and Arrow IPC (`hexaqueue_core.adapters.codec.{json,msgpack,arrow_ipc,framing,registry}`).
+2. **Threshold-Gated Compression & HTTP Negotiation**:
+   - Expose `encode_negotiated_response` and `decode_negotiated_request` in `hexaqueue_server.adapters.api.codec_negotiation` setting `Vary: Accept, Accept-Encoding` and defaulting to `application/json` when clients omit or pass wildcard `Accept` headers.
+
+### Rejected Alternatives
+- *Replacing JSON globally with MessagePack*: Rejected because existing REST callers, dashboards, and curl-based debugging rely on JSON fallback.
+
+---
+
+## ADR-014: Automated Daily SRE Log Digestion & External LLM Egress Boundary
+
+### Context
+Diagnosing intermittent cross-service anomalies across `hexaqueue`, `hexaqueue-dashboard`, and `hexaqueue-worker` on `hq-primary-vnic` required manual `journalctl` inspection, yet sending raw logs to an external LLM risks leaking bearer tokens, auth headers, query secrets, or IPv4 addresses.
+
+### Decision
+1. **Two-Stage Pure-Stdlib Pipeline (`deploy/scripts/log_digest.py`)**:
+   - Stage 1 deterministically collects `journalctl` logs (failing closed on timeout/missing binary), scrubs secrets/IPv4s/hex digests via `redact_line`, normalizes error templates (capped at 220 chars), and evaluates `DigestThresholds`.
+   - Stage 2 fast-exits with zero API calls when healthy, invoking outbound HTTPS to Gemini Flash (`DEFAULT_MODEL = "gemini-3.8-flash"`, configurable via `--model` / `HEXAQUEUE_DIGEST_MODEL`) only when thresholds are breached or `--weekly` is set.
+2. **Single Rolling GitHub Issue**:
+   - Upserts comments on a single open tracking issue rather than flooding issue queues.
+
+### Rejected Alternatives
+- *Streaming raw `journalctl` output directly to an external LLM*: Rejected due to secret/PII egress risk and unnecessary API spend on quiet days.
+
+---
+
+## ADR-015: Cross-Cloud Compute Spillover (GCP Worker Pool Against OCI Control Plane)
+
+### Context
+Running burst workers solely on OCI leaves the cluster exposed to regional capacity shortages (e.g. Ampere A1/A4 out-of-capacity). Adding a GCP Compute Engine Managed Instance Group (MIG) spillover pool against the existing OCI controller, Oracle ADB, and Object Storage CAS provides resilient multi-cloud burst capacity without duplicating the control plane.
+
+### Decision
+1. **Zero-Trust Tailscale Mesh Overlay (extends ADR-012)**:
+   - Cross-cloud workers join the Tailscale tailnet at boot with ephemeral single-use `tag:hq-worker` auth keys, least-privilege ACLs (`deploy/tailscale/policy.hujson`), and direct WireGuard over UDP `41641`. Neither cloud opens public inbound SSH or HTTP API ports for worker traffic.
+2. **External Presigned CAS Access**:
+   - GCP spillover workers fetch/upload collateral artifacts over short-lived presigned/signed HTTPS URLs issued by the OCI controller rather than holding static OCI API keys.
+3. **Provider-Native Identity & Least Privilege**:
+   - OCI workers authenticate via instance principal dynamic group (`hq-worker-dg`); GCP workers run under a dedicated least-privilege service account (`hq-gcp-worker`) with no project-wide owner/editor roles.
+4. **Shared OpenTofu Contract & Generalized Bootstrap Template**:
+   - `deploy/tofu/gcp/` mirrors `deploy/tofu/oci/`'s key output names (`worker_instance_pool_id`, `worker_private_subnet_id`, `collateral_bucket_name`) and consumes the shared `deploy/tofu/templates/worker_bootstrap.sh` (`cloud_provider = "gcp" | "oci"`). The proven `deploy/tofu/oci/templates/worker_bootstrap.sh` remains untouched until GCP is verified live.
+5. **Gated Spillover & Trace Propagation**:
+   - Spillover activation is controlled via OpenFeature / pool priority configuration (`CspProvider`), with distributed traces propagated end-to-end via `hexastack_otel` ambient context headers across controller → GCP worker HTTP/SSE calls.
+
+### Rejected Alternatives
+- *Duplicating a second Hexaqueue controller/DB in GCP*: Rejected due to split-brain scheduling state and unnecessary always-on cost.
+- *Public IP allowlists or static OCI API keys on GCP VMs*: Rejected in favor of Tailscale ephemeral keys and presigned CAS URLs.
